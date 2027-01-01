@@ -80,6 +80,44 @@ class ConfigurationFileGeneratorTest(test_lib.BaseTestCase):
         project_config.rpm_build_dependencies = []
         return project_config
 
+    def _GenerateProject(self, project_config, files):
+        """Runs Generate on a temporary project.
+
+        Args:
+          project_config (ProjectConfiguration): project configuration.
+          files (dict[str, str]): files of the project, where the key is the path
+              relative to the project directory.
+
+        Returns:
+          dict[str, str]: content of the files of the project after generating,
+              where the key is the relative path with "/" as separator.
+        """
+        data_directory = self._GetDataDirectory()
+        template_directory = os.path.join(data_directory, "source", "config")
+        library_name = project_config.library_name
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            proj_root = os.path.join(temp_dir, library_name)
+            for path in (".github/workflows", "dpkg/source", "tests"):
+                os.makedirs(os.path.join(proj_root, *path.split("/")))
+            for path, data in files.items():
+                self._CreateFile(proj_root, path, data)
+
+            generator = config.ConfigurationFileGenerator(
+                temp_dir, data_directory, template_directory
+            )
+            with self._ChangeDirectory(proj_root):
+                generator.Generate(project_config, None)
+
+            contents = {}
+            for root, _, filenames in os.walk(proj_root):
+                for filename in filenames:
+                    path = os.path.join(root, filename)
+                    relative_path = os.path.relpath(path, proj_root)
+                    contents[relative_path.replace(os.sep, "/")] = self._ReadFile(path)
+
+        return contents
+
     def testDependencyAndStatusCallbacks(self):
         """Tests build/package dependency callbacks and development status."""
         data_directory = self._GetDataDirectory()
@@ -299,6 +337,112 @@ class ConfigurationFileGeneratorTest(test_lib.BaseTestCase):
 
                 self.assertTrue(os.path.exists(os.path.join(proj_root, "configure.ac")))
                 self.assertTrue(os.path.exists(os.path.join(proj_root, "acinclude.m4")))
+
+    def testGenerateProjectVariants(self):
+        """Tests Generate with and without Python bindings and tools."""
+        wide_character_function = (
+            "#if defined( LIBCDIRECTORY_HAVE_WIDE_CHARACTER_TYPE )\n"
+            + self._FormatPrototype(
+                "libcdirectory_open_wide", ["void"], export="LIBCDIRECTORY_EXTERN"
+            )
+            + "#endif\n"
+        )
+        cases = [
+            ([], "", "dh $@ --buildsystem=autoconf --with=autoreconf\n"),
+            (["python_bindings"], "", "--with=autoreconf,python3"),
+            (["tools"], wide_character_function, "dh_strip -plibcdirectory-tools"),
+        ]
+        for features, functions, expected_rules in cases:
+            project_config = self._CreateProjectConfig("libcdirectory")
+            project_config.project_features = features
+            project_config.deploy_to_nuget = False
+
+            with self.assertLogs(level="WARNING") as log_context:
+                contents = self._GenerateProject(
+                    project_config,
+                    {
+                        "Makefile.am": "SUBDIRS = \\\n\tlibcdirectory\n",
+                        "include/libcdirectory.h.in": (
+                            self._FormatSection("Support functions") + functions
+                        ),
+                    },
+                )
+
+            self.assertIn(
+                "WARNING:root:Skipping: libcdirectory.nuspec", log_context.output
+            )
+            self.assertNotIn("libcdirectory.nuspec", contents)
+            self.assertIn(expected_rules, contents["dpkg/rules"])
+
+            has_python = "python_bindings" in features
+            has_tools = "tools" in features
+            self.assertEqual("--enable-python" in contents["dpkg/rules"], has_python)
+            self.assertEqual("-tools" in contents["dpkg/rules"], has_tools)
+            self.assertEqual("_build.py" in contents, has_python)
+            self.assertEqual(
+                "dpkg/libcdirectory-python3.install" in contents, has_python
+            )
+            self.assertEqual("dpkg/libcdirectory-tools.install" in contents, has_tools)
+            self.assertIn("dpkg/libcdirectory.install", contents)
+            self.assertIn("/tests/TestFile", contents[".gitignore"])
+            self.assertEqual(
+                "--enable-wide-character-type"
+                in contents[".github/workflows/build_windows.yml"],
+                bool(functions),
+            )
+
+    def testGenerateWithoutIncludeHeader(self):
+        """Tests Generate on a library without include header and Makefile.am."""
+        project_config = self._CreateProjectConfig("libsample")
+
+        contents = self._GenerateProject(
+            project_config, {"Makefile.am": "SUBDIRS = \\\n\tlibsample\n"}
+        )
+
+        self.assertNotIn("dpkg/control", contents)
+        self.assertNotIn("libsample.spec.in", contents)
+        self.assertIn("configure.ac", contents)
+
+    def testGetDpkgPackageDependenciesLexAndYacc(self):
+        """Tests the dpkg packaging dependencies of the lex and yacc tools."""
+        data_directory = self._GetDataDirectory()
+        generator = config.ConfigurationFileGenerator(
+            os.path.dirname(data_directory),
+            data_directory,
+            os.path.join(data_directory, "source", "config"),
+        )
+
+        dependencies = generator._GetDpkgPackageDependencies(
+            {"tools_build_dependencies": ["lex", "yacc"]}
+        )
+        self.assertEqual(dependencies.split().count("flex"), 1)
+        self.assertEqual(dependencies.split().count("byacc"), 1)
+
+        dependencies = generator._GetDpkgPackageDependencies({})
+        self.assertNotIn("flex", dependencies.split())
+        self.assertNotIn("byacc", dependencies.split())
+
+    def testGenerateDpkgSkipsDirectories(self):
+        """Tests that a directory of the dpkg source templates is skipped."""
+        project_config = self._CreateProjectConfig("libsample")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            templates_path = self._CopyTemplates("config", temp_dir)
+            os.makedirs(os.path.join(templates_path, "dpkg", "source", "directory"))
+            proj_root = os.path.join(temp_dir, "libsample")
+            os.makedirs(os.path.join(proj_root, "dpkg", "source"))
+
+            generator = config.ConfigurationFileGenerator(
+                temp_dir, self._GetDataDirectory(), templates_path
+            )
+            template_mappings = generator._GetTemplateMappings(project_config)
+            with self._ChangeDirectory(proj_root):
+                generator._GenerateDpkg(project_config, template_mappings, None, "dpkg")
+
+            names = sorted(os.listdir(os.path.join(proj_root, "dpkg", "source")))
+
+        self.assertEqual(names, ["format", "local-options"])
+        self.assertNotIn("library_name", template_mappings)
 
 
 if __name__ == "__main__":

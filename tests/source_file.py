@@ -425,5 +425,87 @@ typedef intptr_t libsample_item_t;
             self.assertEqual(header.types, ["file", "item"])
 
 
+class SourceFileDetailsTest(test_lib.BaseTestCase):
+    """Tests for format variants of the source files."""
+
+    def testLibraryHeaderFileDescriptions(self):
+        """Tests the value descriptions that are read from the source file."""
+        cases = [
+            ("read_at", "/* Reads data at a specific offset", "data"),
+            ("get_a", "/* Retrieves an identifier", "identifier"),
+            ("get_b", "/* Retrieves the specific entry", "entry"),
+            ("get_c", "/* Retrieves the UTF-16 encoded name", "name"),
+            ("get_d", "/* Retrieves the string value of a name", "name"),
+            ("get_e", "/* Retrieves the string value of an identifier", "identifier"),
+        ]
+        header = "".join(
+            [f"int libsample_item_{name:s}(\n     void );\n" for name, _, _ in cases]
+        )
+        source = "".join(
+            [
+                f"{comment:s}\n */\nint libsample_item_{name:s}(\n"
+                for name, comment, _ in cases
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            header_path = self._CreateFile(temp_dir, "libsample_item.h", header)
+            self._CreateFile(temp_dir, "libsample_item.c", source)
+
+            header_file = source_file.LibraryHeaderFile(header_path)
+            header_file.Read(_MakeProjectConfig())
+
+        for name, _, value_description in cases:
+            function_prototype = header_file.GetTypeFunction("item", name)
+            self.assertEqual(
+                function_prototype.value_description, value_description, name
+            )
+
+    def testLibraryIncludeHeaderFileDebugOutputAndSupport(self):
+        """Tests debug output functions and support functions without prefix."""
+        content = (
+            self._FormatSection("Support functions")
+            + "#if defined( HAVE_DEBUG_OUTPUT )\n"
+            "LIBSAMPLE_EXTERN \\\n"
+            "int libsample_get_version(\n     void );\n"
+            "#endif\n"
+            + self._FormatSection(
+                "Record item functions", [("libsample_record_get_type", ["void"])]
+            )
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = self._CreateFile(temp_dir, "libsample.h.in", content)
+            include_header_file = source_file.LibraryIncludeHeaderFile(path)
+            include_header_file.Read(_MakeProjectConfig())
+
+        function_prototype = include_header_file.functions_per_name[
+            "libsample_get_version"
+        ]
+        self.assertTrue(function_prototype.have_debug_output)
+        # The pseudo types can be retrieved before any other group.
+        self.assertEqual(include_header_file.GetAPIPseudoTypeTestGroups(), ["record"])
+        # Without a check signature function support needs no input.
+        functions, functions_with_input = include_header_file.GetAPIFunctionTestGroups()
+        self.assertEqual(list(functions), ["support"])
+        self.assertEqual(list(functions_with_input), [])
+
+        # A function without arguments has no error argument.
+        function_prototype.arguments = []
+        self.assertFalse(include_header_file.HasErrorArgument("support"))
+
+    def testMainMakefileAMFileEmptyLine(self):
+        """Tests that an empty line ends the SUBDIRS of the main Makefile.am."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = self._CreateFile(
+                temp_dir,
+                "Makefile.am",
+                "SUBDIRS = \\\n\tlibcerror \\\n\n\tlibcnotify\n",
+            )
+            makefile_am_file = source_file.MainMakefileAMFile(path)
+            makefile_am_file.Read(_MakeProjectConfig())
+
+        self.assertEqual(makefile_am_file.libraries, ["libcerror"])
+
+
 if __name__ == "__main__":
     unittest.main()

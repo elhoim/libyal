@@ -468,6 +468,92 @@ file: sel_a.txt
             )
             self.assertTrue(generator._HasTests(project_config))
 
+    def testOperationsErrors(self):
+        """Tests operations with a missing operation, value or bad condition."""
+        operations = (
+            "---\n"
+            "identifier: main\n"
+            "type: group\n"
+            "operations:\n"
+            "- bad_condition\n"
+            "- missing_value\n"
+            "- bad_template\n"
+            "- missing_in_sequence\n"
+            "- good_template\n"
+            "---\n"
+            "identifier: good_template\n"
+            "type: template\n"
+            "file: text.txt\n"
+            "---\n"
+            "identifier: bad_condition\n"
+            "type: template\n"
+            "file: text.txt\n"
+            "condition: undefined_name\n"
+            "---\n"
+            "identifier: missing_value\n"
+            "type: template\n"
+            "file: value.txt\n"
+            "placeholders:\n"
+            "- absent.attribute\n"
+            "---\n"
+            "identifier: bad_template\n"
+            "type: template\n"
+            "file: value.txt\n"
+            "---\n"
+            "identifier: missing_in_sequence\n"
+            "type: sequence\n"
+            "input: items\n"
+            "placeholder: item\n"
+            "operations:\n"
+            "- does_not_exist\n"
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self._CreateFile(temp_dir, "operations.yaml", operations)
+            self._CreateFile(temp_dir, "text.txt", "text\n")
+            self._CreateFile(temp_dir, "value.txt", "value=${absent.attribute}\n")
+            output_path = os.path.join(temp_dir, "output")
+
+            generator = self._CreateGenerator(templates_path=temp_dir)
+            with self.assertLogs(level="WARNING") as log_context:
+                generator._GenerateSectionsFromOperationsFile(
+                    "operations.yaml",
+                    "main",
+                    None,
+                    {"items": ["first"]},
+                    output_path,
+                )
+
+            content = self._ReadFile(output_path)
+
+        # Only the template without errors is written.
+        self.assertEqual(content, "text\n")
+        log_output = "\n".join(log_context.output)
+        self.assertIn(
+            "Unable to check condition for operation: bad_condition", log_output
+        )
+        self.assertIn("Missing template placeholder: absent.attribute", log_output)
+        self.assertIn("ERROR:root:Unable to format template:", log_output)
+        self.assertIn("Missing operation: does_not_exist", log_output)
+
+    def testTemplateStringUnrecognizedGroup(self):
+        """Tests substitute with a pattern that has an unrecognized group."""
+
+        class TestTemplateString(interface.TemplateString):
+            """Template string with an additional pattern group."""
+
+            pattern = r"""
+                \$(?:
+                  (?P<escaped>\$) |
+                  (?P<named>[a-z]+) |
+                  {(?P<braced>[a-z]+)} |
+                  (?P<invalid>!) |
+                  (?P<other>@)
+                )
+            """
+
+        with self.assertRaisesRegex(ValueError, "Unrecognized named group"):
+            TestTemplateString("$@").substitute({})
+
 
 if __name__ == "__main__":
     unittest.main()
