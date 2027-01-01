@@ -95,6 +95,17 @@ class FunctionPrototypeTest(test_lib.BaseTestCase):
         self.assertIsNone(other_proto.GetValueName())
         self.assertIsNone(other_proto.GetValueType())
 
+    def testGetValueTypeBeforeValueName(self):
+        """Tests that GetValueType parses the function prototype."""
+        function_prototype = source_code.FunctionPrototype(
+            "libsample_item_get_size", "int"
+        )
+        for argument in ("item", "size", "error"):
+            function_prototype.AddArgumentString(argument)
+
+        self.assertIsNone(function_prototype.GetValueType())
+        self.assertEqual(function_prototype.GetValueName(), "size")
+
 
 class PythonTypeObjectFunctionPrototypeTest(test_lib.BaseTestCase):
     """Tests for PythonTypeObjectFunctionPrototype."""

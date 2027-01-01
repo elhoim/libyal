@@ -26,11 +26,12 @@ class TestProfileTest(test_lib.BaseTestCase):
 class ScriptFileGeneratorTest(test_lib.BaseTestCase):
     """Script files generator tests."""
 
-    def testGenerate(self):
-        """Tests Generate for shell, PowerShell, dokan, and synctestdata scripts."""
-        data_directory = self._GetDataDirectory()
-        template_directory = os.path.join(data_directory, "source", "scripts")
+    def _CreateProjectConfig(self):
+        """Creates a ProjectConfiguration for script files generation.
 
+        Returns:
+          ProjectConfiguration: project configuration.
+        """
         project_config = configuration.ProjectConfiguration()
         project_config.project_name = "libsample"
         project_config.project_year_of_creation = 2015
@@ -45,6 +46,14 @@ class ScriptFileGeneratorTest(test_lib.BaseTestCase):
         project_config.library_name = "libsample"
         project_config.library_name_suffix = "sample"
         project_config.library_description = "Sample library"
+        return project_config
+
+    def testGenerate(self):
+        """Tests Generate for shell, PowerShell, dokan, and synctestdata scripts."""
+        data_directory = self._GetDataDirectory()
+        template_directory = os.path.join(data_directory, "source", "scripts")
+
+        project_config = self._CreateProjectConfig()
         project_config.tests_profiles = ["sampleinfo"]
         project_config.tests_glob_per_profile = ["*.dat"]
         project_config.tests_options_per_profile = ["-q"]
@@ -98,6 +107,40 @@ class ScriptFileGeneratorTest(test_lib.BaseTestCase):
                 sync_text = fh.read()
             self.assertIn("sample.dat", sync_text)
             self.assertIn("log2timeline/dfvfs", sync_text)
+
+    def testGenerateSharedLibraries(self):
+        """Tests that system libraries are not listed as shared libraries."""
+        data_directory = self._GetDataDirectory()
+        project_config = self._CreateProjectConfig()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            proj_root = os.path.join(temp_dir, "libsample")
+            self._CreateFile(
+                proj_root,
+                "Makefile.am",
+                "SUBDIRS = \\\n\tlibbzip2 \\\n\tlibcerror \\\n\tlibcrypto \\\n"
+                "\tlibdl \\\n\tlibsample\n",
+            )
+            templates = os.path.join(temp_dir, "templates")
+            os.makedirs(os.path.join(templates, "directory"))
+            self._CreateFile(templates, "autogen.sh", "${shared_libs}\n${local_libs}\n")
+            self._CreateFile(templates, ".autogen.sh.swp", "swap")
+            # Only generated if the project has a mount tool.
+            self._CreateFile(templates, "builddokan.ps1", "dokan")
+
+            generator = scripts.ScriptFileGenerator(temp_dir, data_directory, templates)
+            with self._ChangeDirectory(proj_root):
+                generator.Generate(project_config, output_writers.FileWriter(proj_root))
+
+            names = sorted(os.listdir(proj_root))
+            content = self._ReadFile(os.path.join(proj_root, "autogen.sh"))
+
+        self.assertEqual(names, ["Makefile.am", "autogen.sh"])
+        # libcrypto and libdl are system libraries.
+        self.assertEqual(
+            content,
+            "libbzip2 libcerror\nlibbzip2 libcerror libcrypto libdl\n",
+        )
 
 
 if __name__ == "__main__":

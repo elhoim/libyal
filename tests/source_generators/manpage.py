@@ -144,6 +144,40 @@ class ManPageGeneratorsTest(test_lib.BaseTestCase):
             self.assertIn("Example command.", info_man)
             self.assertIn(".Xr sampleexport 1", info_man)
 
+    def testLibraryManPageDebugOutputFunctions(self):
+        """Tests a section with a debug output function."""
+        data_directory = self._GetDataDirectory()
+        template_directory = os.path.join(
+            data_directory, "source", "manuals", "libyal.3"
+        )
+        project_config = self._CreateProjectConfig()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            proj_root = os.path.join(temp_dir, "libsample")
+            self._CreateFile(proj_root, "manuals/libsample.3")
+            self._CreateFile(
+                proj_root,
+                "include/libsample.h.in",
+                self._FormatSection("Notify functions")
+                + "#if defined( HAVE_DEBUG_OUTPUT )\n"
+                "LIBSAMPLE_EXTERN \\\n"
+                "int libsample_debug_print(\n     void );\n"
+                "#endif\n"
+                "LIBSAMPLE_EXTERN \\\n"
+                "int libsample_notify_set_verbose(\n     void );\n",
+            )
+            generator = manpage.LibraryManPageGenerator(
+                temp_dir, data_directory, template_directory
+            )
+            with self._ChangeDirectory(proj_root):
+                generator.Generate(project_config, output_writers.FileWriter(proj_root))
+
+            content = self._ReadFile(os.path.join(proj_root, "manuals", "libsample.3"))
+
+        self.assertIn("libsample_notify_set_verbose", content)
+        # A debug output function is not a wide character or libbfio function.
+        self.assertNotIn("Available when compiled", content)
+
 
 if __name__ == "__main__":
     unittest.main()

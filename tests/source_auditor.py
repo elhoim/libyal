@@ -1,6 +1,7 @@
 """Tests for the libyal source code auditor classes."""
 
 import os
+import subprocess
 import tempfile
 import unittest
 
@@ -492,6 +493,171 @@ on_error:
                 "/tmp/other", []
             ),
             "libcustom",
+        )
+
+
+class SourceAuditorDetailsTest(test_lib.BaseTestCase):
+    """Tests for format variants of the source code auditor."""
+
+    # pylint: disable=protected-access
+
+    def _Audit(self, relative_path, content):
+        """Audits a file of the libfoo library.
+
+        Args:
+          relative_path (str): relative path of the file.
+          content (str): content of the file.
+
+        Returns:
+          list[tuple[int, str]]: line numbers and categories of the findings,
+              without those about the missing license header.
+        """
+        auditor = source_auditor.SourceAuditor(library_name="libfoo")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            full_path = self._CreateFile(temp_dir, relative_path, content)
+            findings = auditor.AuditFile(
+                full_path, relative_path=relative_path, library_name="libfoo"
+            )
+
+        return [
+            (finding.line_number, finding.category)
+            for finding in findings
+            if finding.category != "license"
+        ]
+
+    def testGetTrackedFilesOfGitRepository(self):
+        """Tests that only the tracked files of a git repository are listed."""
+        # A git hook sets these, git would then change the repository of the hook.
+        if "GIT_DIR" in os.environ or "GIT_INDEX_FILE" in os.environ:
+            raise unittest.SkipTest("running inside a git hook")
+
+        auditor = source_auditor.SourceAuditor()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self._CreateFile(temp_dir, "tracked.c")
+            self._CreateFile(temp_dir, "untracked.c")
+            try:
+                for arguments in (["init", "-q"], ["add", "tracked.c"]):
+                    subprocess.check_call(["git", "-C", temp_dir] + arguments)
+            except (OSError, subprocess.CalledProcessError):
+                raise unittest.SkipTest("git is not available")
+
+            paths = auditor._GetTrackedFiles(temp_dir)
+
+        self.assertEqual(paths, ["tracked.c"])
+
+    def testSystemIncludesOrder(self):
+        """Tests the order of system includes of libraries."""
+        content = "#include <common.h>\n\n#include <libz.h>\n#include <liba.h>\n"
+        findings = self._Audit("libfoo/libfoo_a.c", content)
+        self.assertEqual(findings, [(3, "include-order")])
+
+        content = "#include <common.h>\n\n#include <liba.h>\n#include <libz.h>\n"
+        findings = self._Audit("libfoo/libfoo_a.c", content)
+        self.assertEqual(findings, [])
+
+    def testEndifWithoutIf(self):
+        """Tests that a #endif without #if is ignored."""
+        findings = self._Audit("libfoo/libfoo_a.c", "#endif\n\nint a;\n")
+        self.assertEqual(findings, [])
+
+    def testBareBlockAfterComment(self):
+        """Tests that comments before a block are skipped."""
+        content = "if( a == 1 )\n\t/* comment */\n\n\t{\n\t}\n"
+        findings = self._Audit("libfoo/libfoo_a.c", content)
+        self.assertEqual(findings, [(2, "single-line-comment")])
+
+        content = "\ta = 1;\n\t/* comment */\n\n\t{\n\t}\n"
+        findings = self._Audit("libfoo/libfoo_a.c", content)
+        self.assertEqual(findings, [(2, "single-line-comment"), (4, "bare-block")])
+
+    def testCallAlignmentIgnoresPreprocessor(self):
+        """Tests that calls in a preprocessor line are not checked."""
+        findings = self._Audit(
+            "libfoo/libfoo_a.c", "\t#define A( b ) function_name(\nb )\n"
+        )
+        self.assertEqual(findings, [])
+
+        findings = self._Audit("libfoo/libfoo_a.c", "\tresult = function_name(\nb );\n")
+        self.assertEqual(findings, [(2, "call-indent")])
+
+    def testDeclarationsInConditional(self):
+        """Tests that arrays in a conditional may follow other declarations."""
+        template = (
+            "int libfoo_a(\n     void )\n{{\n"
+            "\tint result = 0;\n"
+            "{0:s}"
+            "\tuint8_t data[ 16 ];\n"
+            "{1:s}"
+            "\n\treturn( result );\n}}\n"
+        )
+        findings = self._Audit("libfoo/libfoo_a.c", template.format("", ""))
+        self.assertEqual(findings, [(5, "decl-order")])
+
+        content = template.format("#if defined( WINAPI )\n", "#endif\n")
+        findings = self._Audit("libfoo/libfoo_a.c", content)
+        self.assertEqual(findings, [])
+
+    def testClassifyDeclLineMemberAssignment(self):
+        """Tests that an assignment to a member is not a declaration."""
+        auditor = source_auditor.SourceAuditor()
+        line = "\titem->value = 1;"
+        self.assertEqual(auditor._ClassifyDeclLine(line, line.strip()), "code")
+
+    def testMakefileAMValues(self):
+        """Tests Makefile.am variables with a value on the first line."""
+        lines = [
+            "# comment",
+            "DISTCLEANFILES = Makefile.in \\",
+            "\tMakefile",
+        ]
+        auditor = source_auditor.SourceAuditor()
+
+        findings = auditor._CheckMakefileAm("Makefile.am", lines)
+
+        self.assertEqual(
+            [(finding.line_number, finding.category) for finding in findings],
+            [(2, "makefile-distclean")],
+        )
+
+    def testInternalTestGuardsPreconditions(self):
+        """Tests the conditions under which test guards are not checked."""
+        auditor = source_auditor.SourceAuditor()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.assertEqual(auditor._CheckInternalTestGuards(temp_dir, [], None), [])
+            self.assertEqual(
+                auditor._CheckInternalTestGuards(temp_dir, [], "libfoo"), []
+            )
+            self._CreateFile(temp_dir, "include/libfoo.h.in")
+            self.assertEqual(
+                auditor._CheckInternalTestGuards(temp_dir, [], "libfoo"), []
+            )
+
+    def testInternalTestGuardsNested(self):
+        """Tests that calls are only accepted within the DLL import guard."""
+        auditor = source_auditor.SourceAuditor()
+        test_source = (
+            "#endif\n"
+            "#if defined( __GNUC__ ) && !defined( LIBFOO_DLL_IMPORT )\n"
+            "\tlibfoo_internal_a();\n"
+            "#endif\n"
+            "\tlibfoo_internal_a();\n"
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self._CreateFile(temp_dir, "include/libfoo.h.in")
+            self._CreateFile(
+                temp_dir, "libfoo/libfoo_a.h", "int libfoo_internal_a(\nvoid );\n"
+            )
+            self._CreateFile(temp_dir, "tests/foo_test_a.c", test_source)
+
+            findings = auditor._CheckInternalTestGuards(
+                temp_dir,
+                ["libfoo/libfoo_a.h", "tests/foo_test_a.c"],
+                "libfoo",
+            )
+
+        self.assertEqual(
+            [(finding.path, finding.line_number) for finding in findings],
+            [("tests/foo_test_a.c", 5)],
         )
 
 

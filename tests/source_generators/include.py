@@ -111,6 +111,51 @@ class IncludeSourceFileGeneratorTest(test_lib.BaseTestCase):
             self.assertIn("typedef intptr_t libolecf_file_t;", types_text)
             self.assertIn("typedef intptr_t libolecf_item_t;", types_text)
 
+    def testGenerateMapiHeader(self):
+        """Tests the include Makefile.am of a library with a MAPI header."""
+        data_directory = self._GetDataDirectory()
+        template_directory = os.path.join(data_directory, "source", "include")
+
+        for library_name, has_mapi in (("libpff", True), ("libsample", False)):
+            project_config = self._CreateProjectConfig(library_name)
+
+            with tempfile.TemporaryDirectory() as temp_dir:
+                proj_root = os.path.join(temp_dir, library_name)
+                os.makedirs(os.path.join(proj_root, "include", library_name))
+                self._CreateFile(
+                    proj_root,
+                    f"include/{library_name:s}.h.in",
+                    self._FormatSection("Support functions"),
+                )
+                for filename in ("definitions.h.in", "extern.h"):
+                    self._CreateFile(
+                        proj_root, f"include/{library_name:s}/{filename:s}"
+                    )
+                self._CreateFile(
+                    proj_root,
+                    "Makefile.am",
+                    f"SUBDIRS = \\\n\t{library_name:s}\n",
+                )
+
+                generator = include.IncludeSourceFileGenerator(
+                    temp_dir, data_directory, template_directory
+                )
+                with self._ChangeDirectory(proj_root):
+                    generator.Generate(
+                        project_config, output_writers.FileWriter(proj_root)
+                    )
+
+                content = self._ReadFile(
+                    os.path.join(proj_root, "include", "Makefile.am")
+                )
+                mapi_exists = os.path.exists(
+                    os.path.join(proj_root, "include", library_name, "mapi.h")
+                )
+
+            self.assertEqual(f"{library_name:s}/mapi.h" in content, has_mapi)
+            # Headers that do not exist yet are not created.
+            self.assertFalse(mapi_exists)
+
 
 if __name__ == "__main__":
     unittest.main()

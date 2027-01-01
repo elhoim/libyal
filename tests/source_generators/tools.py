@@ -58,6 +58,36 @@ class ToolSourceFileGeneratorTest(test_lib.BaseTestCase):
         project_config.mount_tool_source_type = "volume"
         return project_config
 
+    def _GenerateTools(self, project_config):
+        """Generates the tools of a project with an info and a mount tool.
+
+        Args:
+          project_config (ProjectConfiguration): project configuration.
+
+        Returns:
+          dict[str, str]: content of the files of the tools directory.
+        """
+        data_directory = self._GetDataDirectory()
+        template_directory = os.path.join(data_directory, "source", "yaltools")
+        suffix = project_config.library_name_suffix
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            proj_root = os.path.join(temp_dir, project_config.library_name)
+            tools_dir = os.path.join(proj_root, project_config.tools_directory)
+            for filename in (f"{suffix:s}info.c", f"{suffix:s}mount.c"):
+                self._CreateFile(tools_dir, filename)
+
+            generator = tools.ToolSourceFileGenerator(
+                temp_dir, data_directory, template_directory
+            )
+            with self._ChangeDirectory(proj_root):
+                generator.Generate(project_config, output_writers.FileWriter(proj_root))
+
+            return {
+                filename: self._ReadFile(os.path.join(tools_dir, filename))
+                for filename in os.listdir(tools_dir)
+            }
+
     def testGenerateMissingToolsDir(self):
         """Tests Generate returns early when tools directory is missing."""
         data_directory = self._GetDataDirectory()
@@ -201,6 +231,38 @@ class ToolSourceFileGeneratorTest(test_lib.BaseTestCase):
                 self.assertTrue(
                     os.path.exists(os.path.join(tools_dir, "mount_handle.c"))
                 )
+
+    def testGenerateMountToolKeysParentAndMultiSource(self):
+        """Tests mount tool options of keys, parents and multiple source files."""
+        # libbde has its own variant of the keys code.
+        for library_name, has_own_variant in (("libbde", True), ("libfvde", False)):
+            project_config = self._CreateProjectConfig(
+                library_name, mount_features=["keys", "multi_source", "parent"]
+            )
+            project_config.info_tool_source_type = None
+            for name in ("access", "creation", "inode_change", "modification"):
+                setattr(
+                    project_config,
+                    f"mount_tool_file_entry_{name:s}_time_type",
+                    "filetime",
+                )
+
+            contents = self._GenerateTools(project_config)
+
+            self.assertIn('"the source file"', contents[f"{library_name[3:]:s}info.c"])
+            mount_handle = contents["mount_handle.c"]
+            self.assertIn("mount_handle_set_keys(", mount_handle)
+            for expected in (
+                "tools_libcsplit.h",
+                "full_volume_encryption_key_size = 16;",
+                "full_volume_encryption_key_size > 0 )",
+            ):
+                self.assertEqual(expected in mount_handle, has_own_variant, expected)
+
+            self.assertEqual(
+                "full_volume_encryption_key_size;" in contents["mount_handle.h"],
+                has_own_variant,
+            )
 
 
 if __name__ == "__main__":
